@@ -50,6 +50,7 @@ typedef Eigen::Matrix<double, nJoints, nEndEff> JacMtx;
 
 struct RobotParameters {
     bool configFlag; // flag for using dynamic reconfigure
+    bool calibFlag; // flag for using calibration mode
     bool leftFlag;
     bool wristFlag;
     Eigen::VectorXd c0; // coulomb friction const of joint [Nm]

@@ -1,11 +1,14 @@
 <?xml version="1.0"?>
 <launch>
-    <arg name="paddle_name" default="BottomRight"/>
+    <arg name="paddle_name" default="B_BackRight"/>
     <arg name="robot_name" default="m1_x"/>
+    <!-- 30-min thigh reference for trajectory_playback (mode 13) -->
+    <arg name="trajectory_file" default="$(find CORC)/../../m1_fox_bench_v1/bench/continuous_30min_v1/trajectory_analysis.csv"/>
 
     <!-- CORC M1_X -->
     <node name="m1_$(arg paddle_name)" pkg="CORC" type="MultiM1Machine_APP" output="screen" args="-can can0">
     <param name="robot_name" value = "$(arg robot_name)"/>
+    <param name="trajectory_file" value="$(arg trajectory_file)"/>
     </node>
 
     <!-- rqt -->

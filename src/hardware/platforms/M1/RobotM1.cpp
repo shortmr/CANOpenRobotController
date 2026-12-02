@@ -36,6 +36,7 @@ RobotM1::RobotM1(std::string robotName) : Robot(), calibrated(false), maxEndEffV
 
     // Initializing the yaml parameters to zero
     m1Params.configFlag = true;
+    m1Params.calibFlag = true;
     m1Params.leftFlag = false;
     m1Params.wristFlag = false;
     m1Params.c0 = Eigen::VectorXd::Zero(M1_NUM_JOINTS);
@@ -178,6 +179,7 @@ bool RobotM1::initializeRobotParams(std::string robotName)
 
     // getting the parameters from the yaml file
     m1Params.configFlag = params["config_flag"].as<bool>();
+    m1Params.calibFlag = params["calib_flag"].as<bool>();
     m1Params.leftFlag = params[robotName]["left"].as<bool>();
     m1Params.wristFlag = params[robotName]["wrist"].as<bool>();
     for (int i = 0; i < M1_NUM_JOINTS; i++)

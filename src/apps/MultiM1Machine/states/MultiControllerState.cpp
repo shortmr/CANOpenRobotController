@@ -84,6 +84,27 @@ void MultiControllerState::entry(void)
     max_tau = 4;
     dir = true;
 
+    // Trajectory playback (mode 13): load the reference once here, never in the control loop
+    ros::NodeHandle nh("~");
+    std::string traj_file;
+    nh.param<std::string>("trajectory_file", traj_file, "");
+    if (traj_file.empty())
+    {
+        spdlog::warn("No ~trajectory_file parameter set: trajectory_playback (mode 13) disabled.");
+    }
+    else if (traj_.load(traj_file, "t", "thigh_bench_deg", "thigh_bench_dps", "thigh_bench_dps2"))
+    {
+        spdlog::info("Trajectory loaded: {} samples, {:.1f}..{:.1f} s, thigh {:.2f}..{:.2f} deg, peak {:.1f} deg/s ({})",
+                     traj_.size(), traj_.startTime(), traj_.endTime(), traj_.minPos(), traj_.maxPos(), traj_.maxAbsVel(), traj_file);
+    }
+    else
+    {
+        spdlog::error("Trajectory load failed ({}): {}. trajectory_playback (mode 13) disabled.", traj_file, traj_.error());
+    }
+    traj_pub_ = nh.advertise<sensor_msgs::JointState>("trajectory", 10);
+    traj_msg_.name = {"t_ref", "rate", "stage", "q_ref", "dq_ref", "dq_cmd", "q", "dq"}; // all in position[], deg / deg/s / s
+    traj_msg_.position.resize(traj_msg_.name.size());
+
     digitalInValue_ = 0;
     digitalOutValue_ = 0;
     robot_->setDigitalOut(digitalOutValue_);
@@ -277,67 +298,8 @@ void MultiControllerState::during(void)
         }
     }
     else if (controller_mode_ == 6)
-    { // step angle - zero velocity mode
-        double time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - time0).count() / 1000.0;
-        JointVec dq_t;
-        q = robot_->getJointPos();
-        if (fixed_stage_ == 2)
-        {
-            // set step angle
-            if (abs(q(0) - step_angle_) < 0.001)
-            {
-                std::cout << "Holding user position with zero velocity" << std::endl;
-                dq_t(0) = 0.0;
-                fixed_stage_ = 3;
-                time0 = std::chrono::steady_clock::now();
-            }
-            else
-            {
-                robot_->printJointStatus();
-                if ((q(0) - step_angle_) > 0.0)
-                {
-                    dq_t(0) = -2.0;
-                }
-                else
-                {
-                    dq_t(0) = 2.0;
-                }
-            }
-        }
-        else if (fixed_stage_ == 3)
-        {
-            if (time > 4.0)
-            {
-                if (step_angle_ < prom_df + 10.0 && step_angle_ >= prom_pf)
-                {
-                    fixed_stage_ = 2;
-                    step_angle_ = step_angle_ + 10.0;
-                }
-                else
-                {
-                    fixed_stage_ = 4;
-                    std::cout << "Finished" << std::endl;
-                }
-            }
-            else
-            {
-                dq_t(0) = 0.0;
-            }
-        }
-        else if (fixed_stage_ == 4)
-        {
-            dq_t(0) = 0.0;
-        }
-
-        if ((dq_t(0) < 0.0 && q(0) < prom_pf) || (dq_t(0) > 0.0 && q(0) > prom_df))
-        {
-            dq_t(0) = 0.0;
-            fixed_stage_ = 4;
-            std::cout << "Outside passive limits" << std::endl;
-        }
-
-        // set velocity for joint
-        if (robot_->setJointVel(dq_t) != SUCCESS)
+    { // zero velocity mode - hold current position via the drive velocity loop
+        if (robot_->setJointVel(Eigen::VectorXd::Zero(M1_NUM_JOINTS)) != SUCCESS)
         {
             std::cout << "Error " << std::endl;
         }
@@ -444,6 +406,183 @@ void MultiControllerState::during(void)
         {
             std::cout << "Error: " << std::endl;
         }
+    }
+    else if (controller_mode_ == 9)
+    { // triangle back-and-forth trajectory - bang-bang VELOCITY control (self-contained, no force sensor)
+        const double SINE_LIMIT_MARGIN = 3.0; // stay this far [deg] inside the hard joint limits
+        const double SINE_MAX_SPEED = 360.0;  // hard cap on commanded speed [deg/s]
+        const double SINE_MAX_ACCEL = 4000.0; // hard cap on rate of change of the commanded velocity [deg/s^2]
+        const double SINE_OVERSHOOT_TOL = 2.0; // past a turn-around point by more than this [deg] -> emergency brake
+
+        // Safe band [deg]: passive (hard) joint limits with a margin - always enforced ...
+        Eigen::VectorXd qp_lim = robot_->getPositionLimits(1); // [df, pf] in rad
+        double lo = std::min(qp_lim(0), qp_lim(1)) * r2d + SINE_LIMIT_MARGIN;
+        double hi = std::max(qp_lim(0), qp_lim(1)) * r2d - SINE_LIMIT_MARGIN;
+        // ... then the active ROM, only if it looks valid (a running set_arom capture
+        // temporarily sets arom_df/arom_pf to 0/90) and not overridden from rqt.
+        if (!sine_passive_rom_ && arom_df - arom_pf > 2.0)
+        {
+            lo = std::max(lo, arom_pf);
+            hi = std::min(hi, arom_df);
+        }
+        if (hi < lo) { hi = lo; }
+
+        // Turn-around points: requested amplitude around the entry position, each side
+        // clamped independently to the band (not forced symmetric - so being near one
+        // edge doesn't starve the amplitude available on the other side).
+        double centre = std::max(lo, std::min(hi, sine_center_));
+        double top = std::min(hi, centre + sine_amp_);
+        double bottom = std::max(lo, centre - sine_amp_);
+
+        // Flip direction early by the braking distance v^2/(2a), so the decelerating ramp
+        // stops at the turn-around point instead of overshooting it (matters at high speed).
+        // The acceleration is latched per stroke (sine_stroke_accel_, updated only when the
+        // commanded velocity crosses zero): lowering sine_accel mid-stroke would otherwise
+        // lengthen the braking distance after the flip was already decided, and overshoot.
+        q = robot_->getJointPos(); // actual position [deg]
+        double brake = sine_cmd_vel_ * sine_cmd_vel_ / (2.0 * sine_stroke_accel_);
+        // Only flip while already moving in the current direction, so a braking distance
+        // larger than the range can't make it chatter back and forth.
+        if (sine_dir_ > 0 && sine_cmd_vel_ >= 0.0 && q(0) >= top - brake)
+        {
+            sine_dir_ = -1;
+        }
+        else if (sine_dir_ < 0 && sine_cmd_vel_ <= 0.0 && q(0) <= bottom + brake)
+        {
+            sine_dir_ = 1;
+        }
+        double accel = sine_stroke_accel_;
+
+        // Hard guard: still moving outwards past a turn-around point -> brake at the maximum rate.
+        if ((q(0) > top + SINE_OVERSHOOT_TOL && sine_cmd_vel_ > 0.0) ||
+            (q(0) < bottom - SINE_OVERSHOOT_TOL && sine_cmd_vel_ < 0.0))
+        {
+            accel = SINE_MAX_ACCEL;
+        }
+
+        // sine_speed_ is the plateau (max) speed - ramp the actual command towards it so
+        // direction reversals decelerate/accelerate smoothly instead of stepping instantly.
+        double speed = std::max(0.0, std::min(SINE_MAX_SPEED, sine_speed_));
+        double target_vel = sine_dir_ * speed;
+        double dt_s = std::min(std::max(dt, 0.0), 0.05); // guard against a stale/large dt
+        double max_dvel = accel * dt_s;
+        double dvel = std::max(-max_dvel, std::min(max_dvel, target_vel - sine_cmd_vel_));
+        double prev_cmd_vel = sine_cmd_vel_;
+        sine_cmd_vel_ += dvel;
+        if (prev_cmd_vel * sine_cmd_vel_ <= 0.0)
+        { // at rest / reversing: safe point to pick up a new sine_accel for the next stroke
+            sine_stroke_accel_ = std::max(10.0, std::min(SINE_MAX_ACCEL, sine_accel_));
+        }
+
+        JointVec dq_t;
+        dq_t(0) = sine_cmd_vel_;
+        if (robot_->setJointVel(dq_t) != SUCCESS)
+        {
+            std::cout << "Error: triangle trajectory velocity command rejected" << std::endl;
+        }
+    }
+    else if (controller_mode_ == 13)
+    { // recorded trajectory playback - VELOCITY control: reference velocity feedforward + P on position error
+        const double TRAJ_LIMIT_MARGIN = 3.0;     // fault if the joint gets this close [deg] to the passive limits
+        const double TRAJ_MAX_SPEED = 360.0;      // hard cap on commanded speed [deg/s]
+        const double TRAJ_MAX_ERR = 10.0;         // tracking error [deg] that triggers a fault stop
+        const double TRAJ_APPROACH_SPEED = 20.0;  // move to the start pose at most this fast [deg/s]
+        const double TRAJ_APPROACH_ACCEL = 50.0;  // ... with this acceleration [deg/s^2]
+        const double TRAJ_RATE_SLEW = 0.5;        // playback rate change per second (smooth start/pause/resume)
+        const double TRAJ_STOP_ACCEL = 2000.0;    // fault: brake the command to zero this fast [deg/s^2]
+
+        double dt_s = std::min(std::max(dt, 0.0), 0.05); // guard against a stale/large dt
+        q = robot_->getJointPos();   // [deg]
+        dq = robot_->getJointVel();  // [deg/s]
+        Eigen::VectorXd qp_lim = robot_->getPositionLimits(1); // [df, pf] in rad
+        double lo = std::min(qp_lim(0), qp_lim(1)) * r2d + TRAJ_LIMIT_MARGIN;
+        double hi = std::max(qp_lim(0), qp_lim(1)) * r2d - TRAJ_LIMIT_MARGIN;
+
+        double p = 0.0, v = 0.0;
+        if (traj_stage_ != 3)
+        {
+            traj_.sample(traj_t_, p, v);
+        }
+        traj_q_ref_ = traj_vertical_used_ + traj_scale_used_ * p;
+        traj_dq_ref_ = 0.0;
+        double err = traj_q_ref_ - q(0);
+        double cmd = 0.0;
+
+        if (traj_stage_ == 0)
+        { // slowly move to the first trajectory sample, then wait there
+            double target = std::max(-TRAJ_APPROACH_SPEED, std::min(TRAJ_APPROACH_SPEED, 2.0 * err));
+            double max_dvel = TRAJ_APPROACH_ACCEL * dt_s;
+            cmd = traj_cmd_vel_ + std::max(-max_dvel, std::min(max_dvel, target - traj_cmd_vel_));
+            traj_settle_ = (std::fabs(err) < 0.5 && std::fabs(dq(0)) < 2.0) ? traj_settle_ + dt_s : 0.0;
+            if (traj_settle_ > 0.5)
+            {
+                traj_stage_ = 1;
+                std::cout << "Trajectory: at start pose (" << traj_q_ref_ << " deg). Tick traj_run to play." << std::endl;
+            }
+        }
+        else if (traj_stage_ == 1)
+        { // play / pause: the playback rate is slewed, so starting, pausing and rate changes are smooth
+            if (!traj_run_)
+            {
+                traj_armed_ = true;
+            }
+            double rate_req = (traj_run_ && traj_armed_) ? std::max(0.05, std::min(1.0, traj_rate_)) : 0.0;
+            double max_drate = TRAJ_RATE_SLEW * dt_s;
+            traj_rate_eff_ += std::max(-max_drate, std::min(max_drate, rate_req - traj_rate_eff_));
+            traj_t_ += traj_rate_eff_ * dt_s;
+            if (traj_t_ >= traj_.endTime())
+            {
+                traj_t_ = traj_.endTime();
+                traj_rate_eff_ = 0.0;
+                traj_stage_ = 2;
+                std::cout << "Trajectory: finished, holding the final pose." << std::endl;
+            }
+            traj_.sample(traj_t_, p, v);
+            traj_q_ref_ = traj_vertical_used_ + traj_scale_used_ * p;
+            traj_dq_ref_ = traj_scale_used_ * v * traj_rate_eff_; // d/dt of q_ref(t_ref(t))
+            err = traj_q_ref_ - q(0);
+            cmd = traj_dq_ref_ + traj_kp_ * err;
+
+            traj_err_sq_ += err * err;
+            traj_err_max_ = std::max(traj_err_max_, std::fabs(err));
+            traj_err_n_++;
+            if (traj_t_ >= traj_next_report_)
+            {
+                std::cout << "Trajectory: t=" << traj_t_ << " s, rate " << traj_rate_eff_ << ", error rms "
+                          << std::sqrt(traj_err_sq_ / std::max(1, traj_err_n_)) << " / max " << traj_err_max_ << " deg" << std::endl;
+                traj_err_sq_ = 0.0;
+                traj_err_max_ = 0.0;
+                traj_err_n_ = 0;
+                traj_next_report_ += 10.0;
+            }
+            if (std::fabs(err) > TRAJ_MAX_ERR || q(0) < lo || q(0) > hi)
+            {
+                traj_stage_ = 3;
+                std::cout << "Trajectory FAULT at t=" << traj_t_ << " s: q=" << q(0) << " deg, ref=" << traj_q_ref_
+                          << " deg (error limit " << TRAJ_MAX_ERR << ", band " << lo << ".." << hi << "). Stopping." << std::endl;
+            }
+        }
+        else if (traj_stage_ == 2)
+        { // finished: hold the final pose
+            cmd = std::max(-TRAJ_APPROACH_SPEED, std::min(TRAJ_APPROACH_SPEED, 2.0 * err));
+        }
+        if (traj_stage_ == 3)
+        { // fault: brake to zero velocity and stay there until the mode is re-selected
+            double max_dvel = TRAJ_STOP_ACCEL * dt_s;
+            cmd = traj_cmd_vel_ - std::max(-max_dvel, std::min(max_dvel, traj_cmd_vel_));
+        }
+
+        traj_cmd_vel_ = std::max(-TRAJ_MAX_SPEED, std::min(TRAJ_MAX_SPEED, cmd));
+        JointVec dq_t;
+        dq_t(0) = traj_cmd_vel_;
+        if (robot_->setJointVel(dq_t) != SUCCESS)
+        {
+            std::cout << "Error: trajectory velocity command rejected" << std::endl;
+        }
+
+        traj_msg_.header.stamp = ros::Time::now();
+        traj_msg_.position = {traj_t_, traj_rate_eff_, (double)traj_stage_, traj_q_ref_, traj_dq_ref_, traj_cmd_vel_, q(0), dq(0)};
+        traj_pub_.publish(traj_msg_);
     }
     else if (controller_mode_ == 10)
     { // system identification - torque mode
@@ -670,31 +809,44 @@ void MultiControllerState::dynReconfCallback(CORC::dynamic_paramsConfig &config,
         std::cout << "Dynamic reconfigure parameter setting is disabled (set configFlag to true to enable)" << std::endl;
     }
 
+    // Sinusoidal position trajectory parameters (always live, independent of configFlag)
+    sine_amp_ = config.sine_amp;
+    sine_speed_ = config.sine_speed;
+    sine_accel_ = config.sine_accel;
+    sine_passive_rom_ = config.sine_passive_rom;
+
+    // Trajectory playback parameters (rate/kp/run live; vertical/scale latched on mode 13 entry)
+    traj_rate_ = config.traj_rate;
+    traj_kp_ = config.traj_kp;
+    traj_run_ = config.traj_run;
+    traj_vertical_ = config.traj_vertical;
+    traj_scale_ = config.traj_scale;
+
     // Switch between AROM measurement
-    // if (set_arom_ != config.set_arom)
-    // {
-    //     set_arom_ = config.set_arom;
-    //     if (!set_arom_)
-    //     {
-    //         // End measurement
-    //         if (arom_df == 0 && arom_pf == 90)
-    //         {
-    //             std::cout << "AROM measurement error " << std::endl;
-    //         }
-    //         else
-    //         {
-    //             arom_center = 0.5 * (arom_df + arom_pf);
-    //             robot_->setMaxActiveAngles(arom_df, arom_pf);
-    //         }
-    //     }
-    //     else
-    //     {
-    //         std::cout << "Begin ROM measurement... " << std::endl;
-    //         arom_df = 0;
-    //         arom_pf = 90;
-    //         arom_center = 45;
-    //     }
-    // }
+    if (set_arom_ != config.set_arom)
+    {
+        set_arom_ = config.set_arom;
+        if (!set_arom_)
+        {
+            // End measurement
+            if (arom_df == 0 && arom_pf == 90)
+            {
+                std::cout << "AROM measurement error " << std::endl;
+            }
+            else
+            {
+                arom_center = 0.5 * (arom_df + arom_pf);
+                robot_->setMaxActiveAngles(arom_df, arom_pf);
+            }
+        }
+        else
+        {
+            std::cout << "Begin ROM measurement... " << std::endl;
+            arom_df = 0;
+            arom_pf = 90;
+            arom_center = 45;
+        }
+    }
     // Switch between PROM measurement
     // if (set_prom_ != config.set_prom)
     // {
@@ -757,10 +909,16 @@ void MultiControllerState::dynReconfCallback(CORC::dynamic_paramsConfig &config,
         controller_mode_ = config.controller_mode;
         if (controller_mode_ == 0)
         {
-            robot_->disableJointPositionSafety(); // temporarily disable limits
-            robot_->initVelocityControl();
-            cali_stage = 1;
-            cali_velocity = -20;
+            if (m1Params.calibFlag) {
+                robot_->disableJointPositionSafety(); // temporarily disable limits
+                robot_->initVelocityControl();
+                cali_stage = 1;
+                cali_velocity = -20;
+            }
+            else {
+                std::cout << "Calibration mode disabled, defaulting to zero_torque (set calibFlag to true to enable)" << std::endl;
+                controller_mode_ = 1;
+            }
         }
 
         cycle = 0;
@@ -778,11 +936,7 @@ void MultiControllerState::dynReconfCallback(CORC::dynamic_paramsConfig &config,
             robot_->initTorqueControl();
 
         if (controller_mode_ == 6)
-        {
             robot_->initVelocityControl();
-            fixed_stage_ = 2;
-            step_angle_ = 15.0;
-        }
         if (controller_mode_ == 7)
         {
             robot_->initPositionControl();
@@ -790,6 +944,14 @@ void MultiControllerState::dynReconfCallback(CORC::dynamic_paramsConfig &config,
         }
         if (controller_mode_ == 8)
             robot_->initVelocityControl();
+        if (controller_mode_ == 9)
+        {
+            robot_->initVelocityControl();
+            sine_center_ = robot_->getJointPos()(0); // oscillate about the current position
+            sine_dir_ = 1; // start by moving towards the top turn-around point
+            sine_cmd_vel_ = 0.0; // ramp up smoothly from rest
+            sine_stroke_accel_ = std::max(10.0, std::min(4000.0, sine_accel_));
+        }
         if (controller_mode_ == 10)
         {
             robot_->initTorqueControl();
@@ -807,6 +969,47 @@ void MultiControllerState::dynReconfCallback(CORC::dynamic_paramsConfig &config,
             robot_->setDigitalOut(0);
         if (controller_mode_ == 12)
             robot_->initVelocityControl();
+        if (controller_mode_ == 13)
+        {
+            robot_->initVelocityControl();
+            traj_vertical_used_ = traj_vertical_; // mapping is fixed for the whole run
+            traj_scale_used_ = traj_scale_;
+            traj_t_ = traj_.loaded() ? traj_.startTime() : 0.0;
+            traj_rate_eff_ = 0.0;
+            traj_cmd_vel_ = 0.0;
+            traj_settle_ = 0.0;
+            traj_armed_ = !traj_run_; // traj_run already ticked: wait for it to be cleared and re-ticked
+            traj_err_sq_ = 0.0;
+            traj_err_max_ = 0.0;
+            traj_err_n_ = 0;
+            traj_next_report_ = traj_t_ + 10.0;
+            traj_stage_ = 0;
+            if (!traj_.loaded())
+            {
+                std::cout << "Trajectory: no trajectory loaded (check ~trajectory_file), not moving." << std::endl;
+                traj_stage_ = 3;
+            }
+            else
+            {
+                // the whole mapped trajectory must fit inside the passive ROM (minus margin)
+                Eigen::VectorXd qp_lim = robot_->getPositionLimits(1);
+                double lo = std::min(qp_lim(0), qp_lim(1)) * r2d + 3.0;
+                double hi = std::max(qp_lim(0), qp_lim(1)) * r2d - 3.0;
+                double a = traj_vertical_used_ + traj_scale_used_ * traj_.minPos();
+                double b = traj_vertical_used_ + traj_scale_used_ * traj_.maxPos();
+                std::cout << "Trajectory: joint range " << std::min(a, b) << ".." << std::max(a, b) << " deg, allowed "
+                          << lo << ".." << hi << " deg, rate " << traj_rate_ << ", kp " << traj_kp_ << std::endl;
+                if (std::min(a, b) < lo || std::max(a, b) > hi)
+                {
+                    std::cout << "Trajectory: does not fit the passive ROM, not moving. Check traj_vertical / traj_scale." << std::endl;
+                    traj_stage_ = 3;
+                }
+                if (!traj_armed_)
+                {
+                    std::cout << "Trajectory: traj_run is already ticked - untick and tick it again to start." << std::endl;
+                }
+            }
+        }
     }
 
     return;

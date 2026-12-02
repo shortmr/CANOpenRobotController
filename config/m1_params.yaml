@@ -1,4 +1,5 @@
 config_flag: false # flag for manual setting of rqt gui parameters (dynamic_reconfigure)
+calib_flag: true
 
 ############### HRCEML RehabWeek ANKLES ###############
 # m1_x:
@@ -87,8 +88,8 @@ m1_x:
   sensor_cutoff_freq: [ 15.0 ] # cutoff frequency for lowpass interaction torque, angle and velocity filter [Hz]
   motor_torque_cutoff_freq: [ 50.0 ] # cutoff frequency for lowpass motor torque command filter [Hz]
   tick_max: [ 60.0 ] # counter for integral term reset [s]
-  tracking_df: [120] # max range of motion angle [deg]
-  tracking_pf: [60] # min range of motion angle [deg]
+  tracking_df: [127.960] # max range of motion angle [deg]
+  tracking_pf: [63.624] # min range of motion angle [deg]
   passive_df: [ 140 ] # max passive range of motion angle [deg]
   passive_pf: [ 40 ] # min passive range of motion angle [deg]
   mvc_df: [ 20 ] # MVCT in dorsiflexion [Nm]
